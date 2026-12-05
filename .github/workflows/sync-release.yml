@@ -8,23 +8,78 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-release
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
       - name: Sync release branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
-          git clone --depth 1 --branch release https://github.com/Loyalsoldier/geoip.git upstream-release
-          cd upstream-release
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add target "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git push --force target HEAD:release
+          set -euo pipefail
 
-      - name: Purge jsDelivr CDN
-        if: always()
-        run: |
-          for file in geoip.dat geoip.dat.sha256sum text/cn.txt text/telegram.txt; do
-            curl -fsSL "https://purge.jsdelivr.net/gh/${{ github.repository }}@release/${file}" || true
-          done
+          upstream_url="https://github.com/Loyalsoldier/geoip.git"
+          origin_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          upstream_sha="$(git ls-remote "$upstream_url" refs/heads/release | awk 'NR==1 {print $1}')"
+          local_sha="$(git ls-remote "$origin_url" refs/heads/release | awk 'NR==1 {print $1}')"
+
+          if [[ -z "$upstream_sha" ]]; then
+            echo "::error::upstream release branch not found"
+            exit 1
+          fi
+
+          if [[ "$upstream_sha" == "$local_sha" ]]; then
+            echo "release already matches upstream ($upstream_sha); skipping push and purge"
+            exit 0
+          fi
+
+          echo "release ${local_sha:-<missing>} -> $upstream_sha"
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          git init --quiet "$tmp/meta"
+          git -C "$tmp/meta" fetch --filter=blob:none --depth=1 "$upstream_url" "$upstream_sha"
+          if [[ -n "$local_sha" ]]; then
+            git -C "$tmp/meta" fetch --filter=blob:none --depth=1 "$origin_url" "$local_sha"
+            git -C "$tmp/meta" diff --no-renames --name-only -z "$local_sha" "$upstream_sha" > "$tmp/changed"
+          else
+            git -C "$tmp/meta" ls-tree -r -z --name-only "$upstream_sha" > "$tmp/changed"
+          fi
+
+          changed_count="$(tr '\0' '\n' < "$tmp/changed" | sed '/^$/d' | wc -l | tr -d ' ')"
+          echo "paths to purge after push: $changed_count"
+
+          git clone --depth 1 --branch release "$upstream_url" "$tmp/src"
+          cloned="$(git -C "$tmp/src" rev-parse HEAD)"
+          if [[ "$cloned" != "$upstream_sha" ]]; then
+            echo "::error::cloned HEAD $cloned does not match upstream $upstream_sha"
+            exit 1
+          fi
+          git -C "$tmp/src" push --force "$origin_url" HEAD:release
+          echo "pushed $cloned to release"
+
+          # Push first so a purge cannot recache the previous tree.
+          # Batches of 8, then a one-second pause. A failed purge does not fail the job.
+          batch=0
+          while IFS= read -r -d '' path; do
+            [[ -z "$path" ]] && continue
+            enc="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$path")"
+            curl -fsS --retry 2 --retry-delay 1 --max-time 30 \
+              "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@release/${enc}" \
+              || echo "::warning::purge failed: ${path}" &
+            batch=$((batch + 1))
+            if (( batch == 8 )); then
+              wait || true
+              batch=0
+              sleep 1
+            fi
+          done < "$tmp/changed"
+          wait || true
+          echo "purge finished ($changed_count paths)"
